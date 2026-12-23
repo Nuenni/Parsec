@@ -55,6 +55,11 @@ Texts that name upstream's paid products ("It's a Plan Pro", "It's a Plan
 Cloud") and the one-time request to list the company on itsaplan.dev keep
 upstream's name: they mean those products, not this instance.
 
+No Pro advert in the sidebar: `apps/web/src/ce/SidebarFooterAction.tsx` renders
+nothing, so the yellow "Upgrade to Pro" button above the product mark is gone
+for the instance owner. Hints on locked features (settings, dashboards, agent
+tools) stay, they explain why something is not available.
+
 Upstream now contains what the fork built for sharing: expiring links,
 document sharing with subpages and linked issues, the green globe, the
 Public page of a project and the team From address. Those files follow
