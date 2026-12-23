@@ -23,7 +23,9 @@ changes:
   button and fallback link, and a footer. God can still replace it in God
   mode under Email. The logo is `apps/web/public/parsec-email-logo-v2.png`.
 - The CLA workflow is removed: it asks contributors to sign upstream's
-  Contributor License Agreement, which does not apply to this fork.
+  Contributor License Agreement, which does not apply to this fork. The
+  "Model prices" workflow is removed too: it opens a weekly pull request
+  with a token only upstream has.
 - `publish-images.yml` lowercases the repository name for the GHCR image
   names (`ghcr.io/nuenni/parsec-api`, `-web`, `-worker`, `-bot`).
 - Migration deviations, because production ran our own migrations before
@@ -48,6 +50,10 @@ changes:
   users; the share pages reach people outside the team. Fork only, upstream
   runs unmodified code. The strings are `nav.sourceCode`,
   `common.share.sourceCode` and `common.share.openSource` in every locale.
+
+Texts that name upstream's paid products ("It's a Plan Pro", "It's a Plan
+Cloud") and the one-time request to list the company on itsaplan.dev keep
+upstream's name: they mean those products, not this instance.
 
 Upstream now contains what the fork built for sharing: expiring links,
 document sharing with subpages and linked issues, the green globe, the
