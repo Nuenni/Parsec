@@ -46,13 +46,31 @@ jobs:
         run: bun run typecheck
 
       # High and critical advisories fail the job; moderate and lower only print.
-      # GHSA-vfj7-8cjw-p6xm (braces) has no patched release and reaches us only through
-      # the Next.js ESLint plugin, which globs the repository's own files.
+      # TODO(croffasia): drop GHSA-fc5q-39xc-vjpf (picomatch ReDoS) once picomatch has a
+      # patched release; 4.0.7 is the latest. No user-supplied glob reaches it: the api gets
+      # it only through Mastra's workspace and skill loaders, which it does not use, and the
+      # other paths are build tools.
+      # Fork: GHSA-42h4-gpjh-8xhf and GHSA-67qx-9g9r-35qr (domutils, no patched release in
+      # range) and GHSA-wp8c-jm64-5g84 (parse5 7, which cheerio and hast-util-raw pin) reach
+      # the api only through juice, which inlines the CSS of the email layout God writes; the
+      # values of people go in escaped. In the web app parse5 7 renders the api's own OpenAPI
+      # reference in the browser. No attacker-shaped document reaches either parser.
       - name: Audit dependencies
-        run: bun audit --audit-level=high --ignore=GHSA-vfj7-8cjw-p6xm
+        run: >-
+          bun audit --audit-level=high --ignore=GHSA-fc5q-39xc-vjpf
+          --ignore=GHSA-42h4-gpjh-8xhf --ignore=GHSA-67qx-9g9r-35qr --ignore=GHSA-wp8c-jm64-5g84
 
       - name: Script tests
         run: bun test scripts/
+
+      - name: Mailer tests
+        run: bun test packages/mailer/
+
+      - name: Editor tests
+        run: bun test packages/editor/
+
+      - name: Runner tests
+        run: bun test packages/runner/
 
   build:
     name: Build apps

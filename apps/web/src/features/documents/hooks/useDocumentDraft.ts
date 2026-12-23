@@ -17,8 +17,8 @@ interface StoredDocumentDraft {
   collaborative?: boolean;
 }
 
-function draftStorageKey(projectKey: string, documentId: number, userId: string) {
-  return `itsaplan:document-draft:${userId}:${projectKey}:${documentId}`;
+function draftStorageKey(spaceKey: string, documentId: number, userId: string) {
+  return `itsaplan:document-draft:${userId}:${spaceKey}:${documentId}`;
 }
 
 function storedDraft(value: string | null): StoredDocumentDraft | null {
@@ -77,21 +77,22 @@ function removeOwnedStoredDraft(storageKey: string | null, writerId: string) {
 }
 
 export function useDocumentDraft({
-  projectKey,
+  spaceKey,
   document,
   editable,
   userId,
   collaborative = false,
 }: {
-  projectKey: string;
+  spaceKey: string;
   document: ProjectDocument;
   editable: boolean;
   userId: string | null;
   collaborative?: boolean;
 }) {
-  const { mutateAsync } = useUpdateDocument(projectKey);
+  const { mutateAsync } = useUpdateDocument(spaceKey);
   const versionRef = useRef(document.version);
   const savingRef = useRef(false);
+  const remoteVersion = useRef(document.version);
   const writerIdRef = useRef(uuid());
   const [legacyDraft, setLegacyDraft] = useState(false);
   const [version, setVersion] = useState(document.version);
@@ -107,11 +108,15 @@ export function useDocumentDraft({
   const [saveState, setSaveState] = useState<DocumentSaveState>('saved');
   const [editorRevision, setEditorRevision] = useState(0);
   const [restoredStorageKey, setRestoredStorageKey] = useState<string | null>(null);
+  // The pending save can change the server copy even if the user has undone the edit.
+  // A recovered pre-collaboration body is local work even if the title matches.
   const dirty =
+    legacyDraft ||
+    saveState === 'saving' ||
     title !== saved.title ||
     (!collaborative &&
       (content !== saved.content || JSON.stringify(contentJson) !== saved.contentJson));
-  const storageKey = userId ? draftStorageKey(projectKey, document.id, userId) : null;
+  const storageKey = userId ? draftStorageKey(spaceKey, document.id, userId) : null;
 
   // Keep an on-device recovery copy. Unlike beforeunload, this also survives
   // App Router links and browser Back/Forward, where React can unmount the editor
@@ -163,12 +168,13 @@ export function useDocumentDraft({
   // cursor. A genuinely newer remote version is adopted only when there is no local
   // work to protect; otherwise the existing conflict flow lets the user review it.
   useEffect(() => {
+    remoteVersion.current = document.version;
     if (document.version <= versionRef.current) return;
     if (dirty || savingRef.current) {
       if (collaborative && document.title === saved.title) {
         versionRef.current = document.version;
         setVersion(document.version);
-        setDraftBaseVersion(document.version);
+        if (saveState !== 'conflict') setDraftBaseVersion(document.version);
       } else setSaveState('conflict');
       return;
     }
@@ -188,6 +194,7 @@ export function useDocumentDraft({
   }, [
     collaborative,
     saved.title,
+    saveState,
     dirty,
     document.content,
     document.contentJson,
@@ -246,6 +253,12 @@ export function useDocumentDraft({
             : {}),
         },
       });
+      // A collaborative save or a refetch can arrive before this response.
+      // Do not roll back the version or clear a newer title conflict.
+      if (updated.version < Math.max(versionRef.current, remoteVersion.current)) {
+        setSaveState((state) => (state === 'saving' ? 'saved' : state));
+        return null;
+      }
       versionRef.current = updated.version;
       setVersion(updated.version);
       // This direct write also runs when navigation unmounted the editor while
@@ -327,13 +340,12 @@ export function useDocumentDraft({
 
   const adoptServerDocument = (latest: ProjectDocument) => {
     if (latest.version < versionRef.current) return;
-    if (
+    const competingTitle =
       collaborative &&
       title !== saved.title &&
       latest.title !== saved.title &&
-      latest.title !== title
-    )
-      setSaveState('conflict');
+      latest.title !== title;
+    if (competingTitle) setSaveState('conflict');
     if (collaborative && (title === saved.title || latest.title === title)) {
       setTitleState(latest.title);
       setSaved((previous) => ({ ...previous, title: latest.title }));
@@ -341,6 +353,9 @@ export function useDocumentDraft({
     const previousVersion = versionRef.current;
     versionRef.current = latest.version;
     setVersion(latest.version);
+    // A body save can advance the session without resolving a title conflict.
+    // Keep the draft's old base so reopening cannot autosave over the other title.
+    if (competingTitle || saveState === 'conflict') return;
     setDraftBaseVersion(latest.version);
     rebaseStoredDraft(storageKey, writerIdRef.current, previousVersion, latest.version);
   };

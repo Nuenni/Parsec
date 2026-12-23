@@ -18,20 +18,11 @@ import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { Calendar } from '@/components/ui/calendar';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
-import { useFormatter, useTranslations } from 'next-intl';
+import { useTranslations } from 'next-intl';
+import { formatDateTime } from '@/utils/dates';
 
-// The quick expiry choices, in days from now.
 const EXPIRY_PRESETS = [1, 3, 7] as const;
 
-type ShareOptionName = 'extended' | 'includeChildren' | 'includeIssues';
-
-const OPTION_TEXT = {
-  extended: { label: 'fullDetails', hint: 'fullDetailsHint' },
-  includeChildren: { label: 'includeSubpages', hint: 'includeSubpagesHint' },
-  includeIssues: { label: 'includeIssues', hint: 'includeIssuesHint' },
-} as const;
-
-// A link set to expire after `days` stops working that many days from now.
 function inDays(days: number): string {
   return new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
 }
@@ -43,7 +34,7 @@ function endOfDay(day: Date): string {
   return at.toISOString();
 }
 
-// A generic public-share dialog for an issue, a saved view or a document. It shows the current
+// A generic public-share dialog for an issue or a saved view. It shows the current
 // state (shared with a copyable link, or not shared) and toggles it through the
 // enable/disable callbacks. The caller supplies the current token, the enable
 // (returns the new token) and disable operations, and the path builder that turns a
@@ -53,7 +44,7 @@ export default function ShareDialog({
   onOpenChange,
   title,
   token,
-  options,
+  extended,
   expiresAt,
   enable,
   disable,
@@ -65,9 +56,8 @@ export default function ShareDialog({
   onOpenChange: (open: boolean) => void;
   title: string;
   token: string | null;
-  // The current link's settings: whether an issue or a view shows its full details, or
-  // whether a document's subpages and the issues it names come with it.
-  options: { name: ShareOptionName; checked: boolean }[];
+  // Whether the current link shows the issue's or the view's full details.
+  extended: boolean;
   // When the current link stops working, or null when it never does.
   expiresAt: string | null;
   // Creates the link, or changes the setting of a live one or when it expires;
@@ -81,7 +71,6 @@ export default function ShareDialog({
   notice?: ReactNode;
 }) {
   const t = useTranslations('common.share');
-  const format = useFormatter();
   const [current, setCurrent] = useState<string | null>(token);
   const [expiry, setExpiry] = useState<string | null>(expiresAt);
   const [expiryOpen, setExpiryOpen] = useState(false);
@@ -119,14 +108,10 @@ export default function ShareDialog({
   }
 
   const onEnable = () =>
-    run(
-      async () =>
-        apply(await enable(Object.fromEntries(options.map((option) => [option.name, false])))),
-      t('createFailed'),
-    );
+    run(async () => apply(await enable({ extended: false })), t('createFailed'));
 
-  const onSetOption = (name: ShareOptionName, next: boolean) =>
-    run(async () => apply(await enable({ [name]: next })), t('changeFailed'));
+  const onSetExtended = (next: boolean) =>
+    run(async () => apply(await enable({ extended: next })), t('changeFailed'));
 
   const onSetExpiry = (next: string | null) => {
     setExpiryOpen(false);
@@ -142,7 +127,7 @@ export default function ShareDialog({
 
   const expiryLabel = expiry
     ? t('expiresOn', {
-        date: format.dateTime(new Date(expiry), { dateStyle: 'medium', timeStyle: 'short' }),
+        date: formatDateTime(expiry),
       })
     : t('neverExpires');
 
@@ -213,24 +198,17 @@ export default function ShareDialog({
               </div>
             )}
 
-            {options.map((option) => (
-              <label
-                key={option.name}
-                className="flex items-center justify-between gap-4 rounded-md border px-3 py-2.5"
-              >
-                <span className="min-w-0">
-                  <span className="block text-sm">{t(OPTION_TEXT[option.name].label)}</span>
-                  <span className="block text-xs text-muted-foreground">
-                    {t(OPTION_TEXT[option.name].hint)}
-                  </span>
-                </span>
-                <Switch
-                  checked={option.checked}
-                  disabled={busy}
-                  onCheckedChange={(next) => void onSetOption(option.name, next)}
-                />
-              </label>
-            ))}
+            <label className="flex items-center justify-between gap-4 rounded-md border px-3 py-2.5">
+              <span className="min-w-0">
+                <span className="block text-sm">{t('fullDetails')}</span>
+                <span className="block text-xs text-muted-foreground">{t('fullDetailsHint')}</span>
+              </span>
+              <Switch
+                checked={extended}
+                disabled={busy}
+                onCheckedChange={(next) => void onSetExtended(next)}
+              />
+            </label>
 
             <div className="flex items-center justify-between gap-4 rounded-md border px-3 py-2.5">
               <span className="min-w-0">
@@ -269,54 +247,7 @@ export default function ShareDialog({
                     <p className="px-3 pt-2 text-xs text-muted-foreground">{t('expiryPickDate')}</p>
                     <Calendar
                       mode="single"
-                      selected={expiry ? new Date(expiry) : undefined}
-                      disabled={{ before: new Date() }}
-                      onSelect={(day) => {
-                        if (day) void onSetExpiry(endOfDay(day));
-                      }}
-                    />
-                  </div>
-                </PopoverContent>
-              </Popover>
-            </div>
-
-            <div className="flex items-center justify-between gap-4 rounded-md border px-3 py-2.5">
-              <span className="min-w-0">
-                <span className="block text-sm">{t('expiry')}</span>
-                <span className="block text-xs text-muted-foreground">{t('expiryHint')}</span>
-              </span>
-              <Popover open={expiryOpen} onOpenChange={setExpiryOpen}>
-                <PopoverTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={busy}
-                    className="h-8 shrink-0 gap-1.5 font-normal"
-                  >
-                    <CalendarClock className="size-4" />
-                    {expiryLabel}
-                    <ChevronDown className="size-3.5 opacity-60" />
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent className="w-auto p-0" align="end">
-                  <div className="flex flex-col p-1">
-                    <ExpiryOption
-                      label={t('neverExpires')}
-                      onSelect={() => void onSetExpiry(null)}
-                    />
-                    {EXPIRY_PRESETS.map((days) => (
-                      <ExpiryOption
-                        key={days}
-                        label={t('expiresInDays', { count: days })}
-                        onSelect={() => void onSetExpiry(inDays(days))}
-                      />
-                    ))}
-                  </div>
-                  <div className="border-t">
-                    <p className="px-3 pt-2 text-xs text-muted-foreground">{t('expiryPickDate')}</p>
-                    <Calendar
-                      mode="single"
+                      fixedWeeks
                       selected={expiry ? new Date(expiry) : undefined}
                       disabled={{ before: new Date() }}
                       onSelect={(day) => {

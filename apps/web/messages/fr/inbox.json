@@ -1,6 +1,11 @@
 {
   "title": "Boîte de réception",
   "empty": "Aucune notification",
+  "blank": {
+    "title": "Votre boîte de réception est vide",
+    "text": "Vous recevez ici une notification quand quelqu'un vous assigne un ticket, vous mentionne ou réagit à votre commentaire, et quand le statut d'un ticket que vous suivez change. Les nouveaux commentaires sont dans Discussions.",
+    "joinRequests": "Les demandes pour rejoindre l'espace de travail arrivent aussi ici, chez les personnes qui y répondent."
+  },
   "selectNotification": "Sélectionnez une notification",
   "backToList": "Boîte de réception",
   "filter": "Filtrer",
@@ -16,7 +21,9 @@
     "assigned": "Assigné",
     "mentioned": "Mentionné",
     "commented": "Commenté",
-    "state_changed": "Changement d'état"
+    "state_changed": "Changement d'état",
+    "reacted": "Réaction",
+    "join_request": "Demandes d'accès"
   },
   "actions": {
     "markRead": "Marquer comme lu",
@@ -33,6 +40,26 @@
     "mentioned": "{who} vous a mentionné",
     "commented": "{who} a commenté",
     "stateChanged": "{who} a fait passer l'état de {from} à {to}",
-    "stateChangedPlain": "{who} a changé l'état"
+    "stateChangedPlain": "{who} a changé l'état",
+    "reacted": "{who} a réagi à votre commentaire avec {emoji}",
+    "join_request": "Demande à rejoindre l'espace de travail"
+  },
+  "joinRequest": {
+    "label": "Demande d'accès",
+    "title": "{name} demande à rejoindre {workspace}",
+    "confirmed": "Adresse confirmée",
+    "signedUp": "Inscrit le {date}",
+    "project": "Projet",
+    "role": "Rôle",
+    "noProjects": "Cet espace de travail n'a pas encore de projet. Créez-en un pour y ajouter {name}.",
+    "add": "Ajouter au projet",
+    "decline": "Refuser",
+    "activity": "Activité",
+    "asked": "<b>{name}</b> a demandé à rejoindre {workspace}",
+    "added": "<b>{who}</b> a ajouté {name} à {project} avec le rôle {role}",
+    "declined": "<b>{who}</b> a refusé la demande",
+    "someone": "Quelqu'un",
+    "undo": "Annuler",
+    "loadFailed": "Impossible de charger la demande."
   }
 }

@@ -3,7 +3,7 @@
 | Before you change                                        | Read                       |
 | -------------------------------------------------------- | -------------------------- |
 | roles, workspaces, invites, members, who may do what     | `docs/dev/access-model.md` |
-| agents, runs, traces, analytics, runner queue, MCP reach | `docs/dev/agents.md`       |
+| agents, runs, traces, analytics, run list, MCP reach     | `docs/dev/agents.md`       |
 | SCIM                                                     | `docs/dev/scim.md`         |
 | test setup, parallel workers                             | `docs/dev/api-tests.md`    |
 
@@ -83,9 +83,9 @@ Enforced through macros in the route options.
   `entityGuard(resource, notFound, resolveProjectId)` and set it in the route options
   (`workItem: "edit"`).
 - **Team-owned resources** (agents, skills, tools, integrations) are under `:teamId` with the
-  `teamPermission` guard. What happens in one project (chat, runs, schedules) stays under
-  `:projectKey`.
-- A route that resolves the project itself calls `assertProjectReachable`, as `entityGuard` does.
+  `teamPermission` guard. Runs, schedules and a chat in one project stay under `:projectKey`. A
+  chat across projects is under `/ai-agents/:agentId` with the `homeChat` guard.
+- A route that resolves the project itself calls `assertReachable` on it, as `entityGuard` does.
   `assertMcpAllowed` alone neither refuses a write to an archived project nor checks the section.
 - A handler that checks a permission itself spreads `requiresPermission([...])` into its `detail`,
   so the MCP tool table still reports what it requires.
@@ -96,9 +96,10 @@ Enforced through macros in the route options.
   at least one owner per project.
 - Whether _the caller_ may reach something goes through `getProjectAccess` / `getTeamAccess`.
   Whether _someone else_ is a member (assignees, mentions, recipients, seats, last-owner) reads
-  the rows, so a workspace manager is in no member list.
-- Member routes use `memberAdmin` or `memberSelfOrAdmin`. Granting `owner`, or a role with a
-  `roleId`, is capped: `assertProjectAdmin`, `mayGrantInviteRanks`, `assertGrantablePermissions`.
+  the rows, so whoever reaches a project by a workspace role or a team rank is in no member list.
+- Member routes use `memberAdmin` or `memberSelfOrAdmin`. Granting `owner`, or a member role (a
+  `roleId` or the default role), is capped: `assertProjectAdmin`, `mayGrantInviteRanks`,
+  `assertGrantablePermissions`.
 - An invite is checked against its sender when made and again when accepted.
 - An agent is never a project owner. An action on an agent that reaches every project it works in
   takes `assertFullAgentAccess`. There is no instance-level agent and no non-human flag on `user`.
@@ -108,6 +109,9 @@ Enforced through macros in the route options.
   role is `member`. Its rank can be changed, and the sync then leaves the row alone.
 - `GET /attachments/:publicId/raw` is public. Keep `X-Content-Type-Options: nosniff`, forced
   download outside a strict media allowlist, and the locked-down CSP.
+- `GET /share/document/:token/assets/:publicId/raw` serves a Docs asset without a session, only
+  while the token is a live link to the page that holds it or to an ancestor that shares its
+  subpages. It sends the same response as the route above.
 
 ## Tests
 

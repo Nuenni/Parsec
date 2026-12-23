@@ -3,50 +3,62 @@
 Parsec is a fork of [It's a Plan](https://github.com/croffasia/itsaplan)
 (itsaplan), licensed under AGPL-3.0.
 
-Modified since October 2026 by nafdo. Based on itsaplan v1.10.0. Notable
+Modified since October 2026 by nafdo. Based on itsaplan v2.1.0. Notable
 changes:
 
-- Rebranding from "It's a Plan" to "Parsec": the product mark in the
-  sidebars (`apps/web/src/ce/BrandMark.tsx`, `ParsecMark.tsx`), the app
-  logo, favicon, Apple and PWA icons, the app name (`APP_NAME`), and the
-  name in emails, the API title, the GitHub link comment and the passkey
-  name. Brand sources are in `assets/parsec/`.
-- Team notification providers have their own From address (SMTP and
-  Resend). Empty falls back to `EMAIL_FROM`, then to the SMTP username.
-- Every outgoing email uses one HTML layout (`emailBody` in
-  `packages/mailer`) modelled on Plane's email templates: dark header with
-  the Parsec logo, a card with heading, button and fallback link, and a
-  footer. The logo is `apps/web/public/parsec-email-logo-v2.png`.
+- Rebranding from "It's a Plan" to "Parsec". Since v2.0 upstream derives the
+  product name from one place, so the fork sets it there: `APP_NAME` in
+  `apps/web/src/utils/app.ts` (web, manifest, sidebar), `PRODUCT_NAME` and
+  `PRODUCT_EMAIL_LOGO` in `packages/auth/src/mail.ts` (email site name and
+  logo when the God settings leave them empty), the API title and health
+  name in `apps/api/src/app.ts`, the passkey name in
+  `packages/auth/src/index.ts`, and the product mark
+  (`apps/web/src/ce/BrandMark.tsx`, `ParsecMark.tsx`). The logo, favicon,
+  Apple and PWA icons are ours (`apps/web/public/`, `src/app/favicon.ico`).
+  Brand sources are in `assets/parsec/`.
+- Emails use upstream's template system (`packages/mailer/src/templates`).
+  The fork only changes its default layout (`DEFAULT_HTML` and `DEFAULT_CSS`
+  in `templates/layout.ts`) to the Parsec look modelled on Plane's email
+  templates: dark header with the logo, a white card with the content,
+  button and fallback link, and a footer. God can still replace it in God
+  mode under Email. The logo is `apps/web/public/parsec-email-logo-v2.png`.
 - The CLA workflow is removed: it asks contributors to sign upstream's
-  Contributor License Agreement, which does not apply to this fork.
+  Contributor License Agreement, which does not apply to this fork. The
+  "Model prices" workflow is removed too: it opens a weekly pull request
+  with a token only upstream has.
 - `publish-images.yml` lowercases the repository name for the GHCR image
   names (`ghcr.io/nuenni/parsec-api`, `-web`, `-worker`, `-bot`).
-- Share links can expire (1, 3 or 7 days or a chosen date). Upstream merged
-  the same feature as croffasia/itsaplan#786 and it ships in v1.10.0, so the
-  v1.10.0 merge dropped our `0159_share_expiry` and kept upstream's
-  `0171_share_expiry` (see PA-15). Fork deviation: that file is patched to
-  `ADD COLUMN IF NOT EXISTS`, because our own migration had already added the
-  columns in production and drizzle checks no hashes. Leave it that way.
-- Documents can be shared with a public read-only link that expires, with
-  an "Include subpages" switch and a "Show linked issues" switch. Offered
-  upstream as croffasia/itsaplan#803, **not** part of v1.10.0: upstream's
-  `0174` is `agent_schedules_permission`, not a document share. Ours is now
-  one migration, `0175_document_share`, generated on top of upstream's `0174`
-  and written with `ADD COLUMN IF NOT EXISTS` plus a guarded constraint,
-  because the columns already exist in production. The feature lives inside
-  the share module (`apps/api/src/modules/share/*`), which upstream also
-  changes: on an upstream merge resolve those files hunk by hunk, never by
-  taking one side whole, or the document sharing disappears.
-- The share dialog takes a list of named options (`extended`,
-  `includeChildren`, `includeIssues`) where upstream has a single `extended`
-  boolean, because a document carries two switches. Callers pass
-  `options={[...]}`, not `extended={...}`.
+- Migration deviations, because production ran our own migrations before
+  upstream shipped the same features. drizzle checks no hashes and only runs
+  an entry whose `when` is later than the newest one it has applied:
+  - `0171_share_expiry` uses `ADD COLUMN IF NOT EXISTS` (share links that
+    expire, upstream croffasia/itsaplan#786, see PA-15).
+  - `0175_document_share` keeps our idempotent SQL and our `when`
+    (1793885792908): production applied it under that timestamp. Upstream
+    merged document sharing as croffasia/itsaplan#803 with an earlier one.
+  - `0176_sharing_controls` has its `when` raised to 1793885792909 in
+    `meta/_journal.json`. Upstream's value is earlier than our `0175`, so
+    drizzle would skip it on production and the `sharing_*` columns would
+    be missing. Keep every later entry later than this one.
+  Leave all three that way, and check the order again on every upstream
+  merge that touches `packages/db/drizzle`.
+- A "Source code" link to this repository sits in the rail of the app
+  sidebar (`SidebarSourceLink.tsx`, rendered by `SidebarRailTools.tsx`) and
+  in the footer of every public share page (`PublicShareFrame.tsx`), both
+  using `SOURCE_CODE_URL` in `apps/web/src/utils/app.ts`. AGPL-3.0 section 13
+  asks a modified version used over a network to offer its source to its
+  users; the share pages reach people outside the team. Fork only, upstream
+  runs unmodified code. The strings are `nav.sourceCode`,
+  `common.share.sourceCode` and `common.share.openSource` in every locale.
 
-- A "Source code" link to this repository sits in the app sidebar and in the
-  footer of every public share page (`SOURCE_CODE_URL` in
-  `apps/web/src/utils/app.ts`). AGPL-3.0 section 13 asks a modified version used
-  over a network to offer its source to its users; the share pages reach people
-  outside the team. Fork only, upstream runs unmodified code.
+Texts that name upstream's paid products ("It's a Plan Pro", "It's a Plan
+Cloud") and the one-time request to list the company on itsaplan.dev keep
+upstream's name: they mean those products, not this instance.
+
+Upstream now contains what the fork built for sharing: expiring links,
+document sharing with subpages and linked issues, the green globe, the
+Public page of a project and the team From address. Those files follow
+upstream unchanged.
 
 The complete source code of the running instance lives in this repository.
 
@@ -115,9 +127,9 @@ Check this list on every upstream merge (PA-11).
 ## Releases and images
 
 A Parsec release is a tag on `parsec-main` named after the upstream release
-it is based on, e.g. `v1.9.0-parsec.1`. Run the "Publish images" workflow
+it is based on, e.g. `v2.1.0-parsec.1`. Run the "Publish images" workflow
 with that tag. Coolify runs the images with `VERSION` set to the version
-without the `v` (`1.9.0-parsec.1`). Prerelease-style tags do not move
+without the `v` (`2.1.0-parsec.1`). Prerelease-style tags do not move
 `latest`.
 
 ## GitHub Actions on a fork
@@ -147,7 +159,7 @@ Found on 05.11.2026, when v1.10.0-parsec.1 could not be built (PA-15).
 ## Working with upstream
 
 Upstream updates are **merged, not rebased**. Rebasing rewrites our history
-and makes `rerere` useless. Merge release tags (`git merge v1.10.0`), not
+and makes `rerere` useless. Merge release tags (`git merge v2.1.0`), not
 upstream `main`, so the running code always matches a published release
 plus our changes.
 

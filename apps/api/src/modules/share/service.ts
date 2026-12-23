@@ -1,5 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { db, documentAsset, issue, projectColumn, projectDocument, projectView } from '@repo/db';
+import {
+  db,
+  documentAsset,
+  issue,
+  projectColumn,
+  projectDocument,
+  projectView,
+  team,
+  workspace,
+} from '@repo/db';
 import {
   and,
   asc,
@@ -14,7 +23,7 @@ import {
   type SQL,
 } from 'drizzle-orm';
 import { HttpError, iso, shareLive } from '#shared/lib';
-import { getProjectById, type ProjectRow } from '#modules/projects/service';
+import { getProjectById, projectFeatures, type ProjectRow } from '#modules/projects/service';
 import { listColumns } from '#modules/columns/service';
 import { listIssueTypes } from '#modules/issue-types/service';
 import { listLabels, listLabelGroups } from '#modules/labels/service';
@@ -30,13 +39,27 @@ import {
 } from '#modules/issues/links';
 import { getParentRef, listSubtasks, type IssueRef } from '#modules/issues/subtasks';
 import { applyFilters } from '#modules/views/filters';
-import { revokedDocumentShare, rewriteAssetUrls } from '#modules/documents/service';
+import { revokedDocumentShare } from '#modules/documents/access';
+import { documentJsonOf } from '#modules/documents/markdown';
+import { expandDocumentBlocks, rewriteAssetUrls } from '#modules/documents/service';
+import { projectSharingEnabled, spaceSharingEnabled } from '#modules/workspaces/service';
+import {
+  inSpace,
+  spaceOf,
+  visibleDocumentSpace,
+  type DocumentSpace,
+} from '#modules/documents/space';
+import { getLimits } from '#shared/limits';
 
 // Public read-only sharing: an issue, a saved view or a document carries an unguessable
 // share_token that, when set, makes it readable without a session through the
 // /share/* routes. Enabling sets the token; revoking clears it. The public reads
 // return a self-contained bundle (project scaffold + the entity) so the read-only
 // page needs no other authenticated call.
+//
+// Turning sharing off for the instance, the workspace or the team closes the links it
+// covers: they answer as unknown and a new one is refused, while revoking still works.
+// The tokens stay, so turning it on again opens the same links.
 
 // The project scaffold a read-only page needs to render issues: the same shape as
 // GET /projects/:projectKey minus the caller's viewer/permissions. Member emails
@@ -65,6 +88,7 @@ export interface SharedIssueBundle {
     links: IssueLinkRow[];
     parent: IssueRef | null;
     subtasks: IssueRef[];
+    ancestors: IssueRef[];
   };
   feed: FeedItemRow[];
 }
@@ -79,7 +103,7 @@ export interface SharedViewBundle {
     // redactIssue).
     extended: boolean;
   };
-  issues: (IssueRow & { links: BoardIssueLink[]; subtaskCount: number })[];
+  issues: (IssueRow & { links: BoardIssueLink[]; subtaskCount: number; checklists: never[] })[];
 }
 
 // The scaffold for a bundle. Without `extended` it carries only what the reduced
@@ -124,6 +148,7 @@ function redactIssue<T extends IssueRow>(row: T): T {
     cycle: null,
     assigneeUserId: null,
     delegateUserId: null,
+    createdByUserId: null,
     labelIds: [],
     fieldValues: [],
   };
@@ -131,10 +156,11 @@ function redactIssue<T extends IssueRow>(row: T): T {
 
 // The read-only feed shows the newest activity; a public share never paginates,
 // so it is capped at listFeed's max page (100). An issue with more than that
-// shows its latest 100 entries.
+// shows its latest 100 entries. Reactions are left out: they name members who wrote
+// nothing in the issue. So are the links to the repository, which may be private.
 async function issueFeed(issueId: number): Promise<FeedItemRow[]> {
   const page = await listFeed(issueId, { limit: 100 });
-  return page.items;
+  return page.items.map((item) => ({ ...item, reactions: [], repositoryComment: null }));
 }
 
 // Builds the read-only bundle for one issue, shared by the shared-issue page and
@@ -142,7 +168,9 @@ async function issueFeed(issueId: number): Promise<FeedItemRow[]> {
 // token in the bundle; it is meaningful only on the shared-issue page and stripped
 // elsewhere, so a shared board never leaks its issues' individual tokens.
 // onlyIssueIds limits the relations and the subtask hierarchy to the issues a
-// shared board shows, so they cannot name one its filter excludes.
+// shared board shows, so they cannot name one its filter excludes. Without it the
+// bundle is a link to one issue, which shares what is under the issue and nothing
+// about its parent.
 async function issueBundle(
   issueRow: IssueRow,
   {
@@ -153,28 +181,40 @@ async function issueBundle(
 ): Promise<SharedIssueBundle> {
   const project = await getProjectById(issueRow.projectId);
   if (!project) throw new Error('project missing for shared issue');
+  const withParent = onlyIssueIds !== undefined;
   const [scaffold, fields, feed, links, parent, subtasks] = await Promise.all([
     buildScaffold(project, extended),
     extended ? getIssueFieldValues(issueRow.id) : [],
     extended ? issueFeed(issueRow.id) : [],
     listIssueLinks(issueRow.id),
-    getParentRef(issueRow.parentId),
+    withParent ? getParentRef(issueRow.parentId) : null,
     listSubtasks(issueRow.id),
   ]);
   const shown = (id: number) => !onlyIssueIds || onlyIssueIds.has(id);
+  // The issues it names keep their assignee private too, as redactIssue does.
+  const visibleRef = (ref: IssueRef): IssueRef =>
+    extended ? ref : { ...ref, assigneeUserId: null };
+  const shownParent = parent && shown(parent.id) ? visibleRef(parent) : null;
   const visible = extended ? issueRow : redactIssue(issueRow);
   return {
     project: scaffold,
     issue: {
       ...visible,
+      parentId: withParent ? visible.parentId : null,
       shareToken: keepShareToken ? issueRow.shareToken : null,
       shareExtended: keepShareToken && issueRow.shareExtended,
+      // The repository may be private.
+      source: null,
       fields,
-      links: links.filter((link) => shown(link.issue.id)),
-      parent: parent && shown(parent.id) ? parent : null,
-      subtasks: subtasks.filter((subtask) => shown(subtask.id)),
+      links: links
+        .filter((link) => shown(link.issue.id))
+        .map((link) => ({ ...link, issue: visibleRef(link.issue) })),
+      parent: shownParent,
+      subtasks: subtasks.filter((subtask) => shown(subtask.id)).map(visibleRef),
+      // A public page names the direct parent only, not the issues above it.
+      ancestors: shownParent ? [shownParent] : [],
     },
-    feed,
+    feed: withParent ? feed : feed.filter((item) => item.action !== 'parent'),
   };
 }
 
@@ -322,10 +362,11 @@ export async function disableViewShare(viewId: number): Promise<boolean> {
 
 // --- Public reads ---------------------------------------------------------------
 
-// The bundle for a shared issue link, or null if no issue carries the token.
+// The bundle for a shared issue link, or null if no issue carries the token or the link
+// is closed.
 export async function getSharedIssue(token: string): Promise<SharedIssueBundle | null> {
   const issueRow = await getIssue(await issueIdByToken(token));
-  if (!issueRow) return null;
+  if (!issueRow || !(await projectSharingEnabled(issueRow.projectId))) return null;
   return issueBundle(issueRow, {
     keepShareToken: true,
     extended: issueRow.shareExtended,
@@ -340,14 +381,12 @@ const sharedViewByToken = (token: string) =>
     activeShare(projectView.shareExpiresAt),
   );
 
-// The bundle for a shared view link, or null if no view carries the token.
+// The bundle for a shared view link, or null if no view carries the token or the link
+// is closed.
 export async function getSharedView(token: string): Promise<SharedViewBundle | null> {
-  const rows = await db
-    .select()
-    .from(projectView)
-    .where(sharedViewByToken(token));
+  const rows = await db.select().from(projectView).where(sharedViewByToken(token));
   const view = rows[0];
-  if (!view) return null;
+  if (!view || !(await projectSharingEnabled(view.projectId))) return null;
   const project = await getProjectById(view.projectId);
   if (!project) return null;
   const [scaffold, issues] = await Promise.all([
@@ -366,7 +405,7 @@ export async function getSharedView(token: string): Promise<SharedViewBundle | n
   for (const row of visible)
     if (row.parentId !== null)
       subtaskCounts.set(row.parentId, (subtaskCounts.get(row.parentId) ?? 0) + 1);
-  const cards = await attachBoardLinks(visible, project.id);
+  const cards = await attachBoardLinks(visible, [project.id]);
   return {
     project: scaffold,
     // The filters stay on the server: they can name assignees, labels and custom
@@ -382,8 +421,12 @@ export async function getSharedView(token: string): Promise<SharedViewBundle | n
     issues: cards.map((i) => ({
       ...(view.shareExtended ? i : redactIssue(i)),
       shareToken: null,
+      // The repository may be private.
+      source: null,
       links: i.links.filter((link) => shown.has(link.issueId)),
       subtaskCount: subtaskCounts.get(i.id) ?? 0,
+      // Checklists stay private on a public board.
+      checklists: [],
     })),
   };
 }
@@ -392,7 +435,7 @@ export async function getSharedView(token: string): Promise<SharedViewBundle | n
 // issue is one the shared view actually shows: it must belong to the view's project
 // and pass the view's filters, so the board token cannot open issues the filter
 // excludes (nor archived issues, which listIssues omits). Null if the token is
-// unknown or the issue is not on the shared board.
+// unknown, the link is closed or the issue is not on the shared board.
 export async function getSharedViewIssue(
   token: string,
   issueId: number,
@@ -405,7 +448,7 @@ export async function getSharedViewIssue(
     })
     .from(projectView)
     .where(sharedViewByToken(token));
-  if (rows.length === 0) return null;
+  if (rows.length === 0 || !(await projectSharingEnabled(rows[0].projectId))) return null;
   const project = await getProjectById(rows[0].projectId);
   if (!project) return null;
   const [columns, issues] = await Promise.all([listColumns(project.id), listIssues(project)]);
@@ -442,12 +485,15 @@ export interface SharedDocumentPage {
   icon: string | null;
 }
 
+// `space` names where the page is: its project with its key, or its team or workspace.
 export interface SharedDocumentBundle {
-  project: { name: string; key: string };
+  space: { name: string; key: string | null };
   document: {
     id: number;
     title: string;
     icon: string | null;
+    cover: string | null;
+    coverPosition: number;
     content: string;
     contentJson: Record<string, unknown> | null;
     fullWidth: boolean;
@@ -455,7 +501,8 @@ export interface SharedDocumentBundle {
   };
   // The pages the link opens, the shared page first with no parent.
   pages: SharedDocumentPage[];
-  // The issues of the project this page names, when the link shows them.
+  // The issues of the project this page names, when the link shows them. A page in no project
+  // shows none.
   issues: SharedDocumentIssue[];
 }
 
@@ -468,14 +515,17 @@ export interface SharedDocumentIssue {
   state: { name: string; color: string };
 }
 
-// The project of a document that may be shared, for the enable/revoke guard. A private
+// The space of a document that may be shared, for the enable/revoke guard. A private
 // page has no public link, so it is not found here.
-export async function shareableDocumentProjectId(documentId: number): Promise<number | null> {
-  const rows = await db
-    .select({ projectId: projectDocument.projectId })
-    .from(projectDocument)
-    .where(and(eq(projectDocument.id, documentId), eq(projectDocument.isPrivate, false)));
-  return rows[0]?.projectId ?? null;
+export async function shareableDocumentSpace(documentId: number): Promise<DocumentSpace | null> {
+  return visibleDocumentSpace(documentId, eq(projectDocument.isPrivate, false));
+}
+
+// Whether the page's space lets a page have a public link.
+export async function documentSharingEnabled(space: DocumentSpace): Promise<boolean> {
+  return space.projectId !== null
+    ? projectSharingEnabled(space.projectId)
+    : spaceSharingEnabled(space.workspaceId, space.teamId);
 }
 
 const readablePage = and(eq(projectDocument.isPrivate, false), isNull(projectDocument.archivedAt));
@@ -522,14 +572,43 @@ export async function disableDocumentShare(documentId: number): Promise<boolean>
   return rows.length > 0;
 }
 
+interface SharedPages {
+  space: DocumentSpace;
+  name: string;
+  // The page's project, for the issues its link shows; null for a page in no project.
+  project: ProjectRow | null;
+  includeIssues: boolean;
+  pages: SharedDocumentPage[];
+}
+
+// The name and project of a shared page's space, or null when its Docs are turned off.
+async function sharedSpace(
+  space: DocumentSpace,
+): Promise<{ name: string; project: ProjectRow | null } | null> {
+  if (space.projectId !== null) {
+    const project = await getProjectById(space.projectId);
+    if (!project || !projectFeatures(project).documents) return null;
+    return { name: project.name, project };
+  }
+  if ((await getLimits(space.workspaceId)).blockedFeatures.includes('documents')) return null;
+  const [row] =
+    space.teamId !== null
+      ? await db.select({ name: team.name }).from(team).where(eq(team.id, space.teamId))
+      : await db
+          .select({ name: workspace.name })
+          .from(workspace)
+          .where(eq(workspace.id, space.workspaceId));
+  return row ? { name: row.name, project: null } : null;
+}
+
 // The shared page of a token and the pages its link opens, or null when no live link
-// carries the token.
-async function sharedDocumentPages(
-  token: string,
-): Promise<{ projectId: number; includeIssues: boolean; pages: SharedDocumentPage[] } | null> {
+// carries the token or the link is closed.
+async function sharedDocumentPages(token: string): Promise<SharedPages | null> {
   const [root] = await db
     .select({
       id: projectDocument.id,
+      workspaceId: projectDocument.workspaceId,
+      teamId: projectDocument.teamId,
       projectId: projectDocument.projectId,
       title: projectDocument.title,
       icon: projectDocument.icon,
@@ -545,10 +624,20 @@ async function sharedDocumentPages(
       ),
     );
   if (!root) return null;
+  const space = spaceOf(root);
+  if (!(await documentSharingEnabled(space))) return null;
+  // Turning Docs off closes the space's links. Turning it on opens the same links again.
+  const owner = await sharedSpace(space);
+  if (!owner) return null;
   const pages: SharedDocumentPage[] = [
     { id: root.id, parentId: null, title: root.title, icon: root.icon },
   ];
-  const shared = { projectId: root.projectId, includeIssues: root.includeIssues, pages };
+  const shared: SharedPages = {
+    space,
+    ...owner,
+    includeIssues: owner.project !== null && root.includeIssues,
+    pages,
+  };
   if (!root.includeChildren) return shared;
   const rows = await db
     .select({
@@ -558,7 +647,7 @@ async function sharedDocumentPages(
       icon: projectDocument.icon,
     })
     .from(projectDocument)
-    .where(and(eq(projectDocument.projectId, root.projectId), readablePage))
+    .where(and(inSpace(space), readablePage))
     .orderBy(asc(projectDocument.position), asc(projectDocument.id));
   const children = new Map<number, SharedDocumentPage[]>();
   for (const row of rows) {
@@ -574,7 +663,8 @@ async function sharedDocumentPages(
 }
 
 // The bundle for a shared document link: the shared page, or one of the subpages its
-// link opens. Null when the token is unknown or the page is not one the link opens.
+// link opens. Null when the token is unknown, the link is closed or the page is not one
+// the link opens.
 export async function getSharedDocument(
   token: string,
   documentId?: number,
@@ -583,30 +673,38 @@ export async function getSharedDocument(
   if (!shared) return null;
   const id = documentId ?? shared.pages[0].id;
   if (!shared.pages.some((page) => page.id === id)) return null;
-  const [[row], project] = await Promise.all([
-    db.select().from(projectDocument).where(eq(projectDocument.id, id)),
-    getProjectById(shared.projectId),
-  ]);
-  if (!row || !project) return null;
+  const [stored] = await db.select().from(projectDocument).where(eq(projectDocument.id, id));
+  if (!stored) return null;
+  const { project } = shared;
+  const row = await expandDocumentBlocks(
+    stored,
+    { ...shared.space, documentId: id, userId: null },
+    true,
+  );
   // Asset URLs need a session. The page reads them through the token instead, from
-  // the web's public /media route.
+  // the web's public /media route. The token goes only into the editor JSON, where each URL is a
+  // value of its own, so a page written as Markdown is sent as JSON too.
   const assetUrl = (_match: string, _prefix: string | undefined, publicId: string) =>
     `/media/share/document/${token}/assets/${publicId}/raw`;
+  const contentJson = row.contentJson ?? documentJsonOf(row.content);
   return {
-    project: { name: project.name, key: project.key },
+    space: { name: shared.name, key: project?.key ?? null },
     document: {
       id: row.id,
       title: row.title,
       icon: row.icon,
-      content: rewriteAssetUrls(row.content, null, assetUrl),
-      contentJson: rewriteAssetUrls(row.contentJson, null, assetUrl),
+      cover: rewriteAssetUrls(row.cover, null, assetUrl, true),
+      coverPosition: row.coverPosition,
+      content: row.content,
+      contentJson: rewriteAssetUrls(contentJson, null, assetUrl, true),
       fullWidth: row.fullWidth,
       updatedAt: iso(row.updatedAt),
     },
     pages: shared.pages,
-    issues: shared.includeIssues
-      ? await issuesBySequence(project.id, namedSequences(project.key, pageTexts(row)))
-      : [],
+    issues:
+      shared.includeIssues && project
+        ? await issuesBySequence(project.id, namedSequences(project.key, pageTexts(row)))
+        : [],
   };
 }
 
@@ -676,9 +774,8 @@ export async function getSharedDocumentIssue(
   issueId: number,
 ): Promise<SharedIssueBundle | null> {
   const shared = await sharedDocumentPages(token);
-  if (!shared?.includeIssues) return null;
-  const project = await getProjectById(shared.projectId);
-  if (!project) return null;
+  const project = shared?.project;
+  if (!shared?.includeIssues || !project) return null;
   const sequences = await sequencesOfShare(
     project.key,
     shared.pages.map((page) => page.id),
