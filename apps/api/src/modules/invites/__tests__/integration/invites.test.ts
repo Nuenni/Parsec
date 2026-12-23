@@ -278,10 +278,10 @@ describe('invites', () => {
         })
         .from(notificationDelivery);
       const email = (to: string) => queued.find((row) => row.recipient === to)!.payload;
-      expect(email('newcomer@example.com').subject).toBe("Приглашение в Marketing в Parsec");
+      expect(email('newcomer@example.com').subject).toBe('Приглашение в Marketing в Parsec');
       expect(email('newcomer@example.com').text).toContain('с ролью владелец');
       expect(email('newcomer@example.com').html).toContain('class="button"');
-      expect(email(known.email).subject).toBe("Vous êtes invité à Marketing sur Parsec");
+      expect(email(known.email).subject).toBe('Vous êtes invité à Marketing sur Parsec');
     });
 
     it('still creates the link when no email provider is configured', async () => {
