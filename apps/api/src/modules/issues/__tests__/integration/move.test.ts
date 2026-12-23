@@ -1,4 +1,6 @@
 import { describe, it, expect, beforeEach } from 'bun:test';
+import { db, issue } from '@repo/db';
+import { eq, sql } from 'drizzle-orm';
 import { authedApi, type Api, ownWorkspaceId, createProject } from '#tests/helpers/app';
 import { signUpTestUser } from '#tests/helpers/auth';
 import { resetDb } from '#tests/helpers/db';
@@ -100,6 +102,43 @@ describe('move issue', () => {
     expect(after.fields.some((f) => f.fieldId === gone.id)).toBe(false);
   });
 
+  for (const scenario of ['new subtask', 'moving parent', 'moving child']) {
+    it(`rejects a parent link across projects during a move (${scenario})`, async () => {
+      const { asOwner, ops, mktColumns } = await setup();
+      const parent = (await createIssue(asOwner, mktColumns[0].id)).data!;
+      const child =
+        scenario === 'new subtask'
+          ? null
+          : (await createIssue(asOwner, mktColumns[0].id, 'Child')).data!;
+      const issueId = scenario === 'moving child' ? child!.id : parent.id;
+      const requests = await db.transaction(async (tx) => {
+        // Hold the move at the target's number allocation, after it has read the subtree.
+        await tx.execute(sql`SELECT id FROM project WHERE id = ${ops.id} FOR UPDATE`);
+        const waitForBlock = async (blocker?: number) => {
+          for (let n = 0; n < 200; n++) {
+            const [row] = await tx.execute(sql`
+            SELECT pid FROM pg_locks WHERE NOT granted
+              AND coalesce(${blocker ?? null}::int, pg_backend_pid()) = ANY(pg_blocking_pids(pid))
+          `);
+            if (row) return Number(row.pid);
+            await Bun.sleep(10);
+          }
+          throw new Error('Expected a blocked request');
+        };
+        const moving = asOwner.issues({ issueId }).move.post({ projectId: ops.id });
+        const pid = await waitForBlock();
+        const linking = child
+          ? asOwner.issues({ issueId: child.id }).patch({ parentId: parent.id })
+          : createIssue(asOwner, mktColumns[0].id, 'Child', parent.id);
+        await waitForBlock(pid);
+        return { moving, linking };
+      });
+      const [moved, linked] = await Promise.all([requests.moving, requests.linking]);
+      expect(moved.status).toBe(200);
+      expect(linked.status).toBe(400);
+    });
+  }
+
   it('moves the subtasks with their parent and detaches a subtask moved alone', async () => {
     const { asOwner, ops, mktColumns } = await setup();
     const parent = (await createIssue(asOwner, mktColumns[0].id, 'Parent')).data!;
@@ -113,6 +152,38 @@ describe('move issue', () => {
     const moved = await read(asOwner, a.id);
     expect(moved).toMatchObject({ projectId: ops.id, parentId: parent.id });
     expect((await read(asOwner, parent.id)).subtasks.map((s) => s.id)).toEqual([a.id]);
+  });
+
+  it('moves the subtasks of a subtask as well', async () => {
+    const { asOwner, ops, mktColumns } = await setup();
+    const top = (await createIssue(asOwner, mktColumns[0].id, 'Top')).data!;
+    const middle = (await createIssue(asOwner, mktColumns[0].id, 'Middle', top.id)).data!;
+    const bottom = (await createIssue(asOwner, mktColumns[0].id, 'Bottom', middle.id)).data!;
+
+    const res = await asOwner.issues({ issueId: top.id }).move.post({ projectId: ops.id });
+    expect(res.status).toBe(200);
+    expect(await read(asOwner, bottom.id)).toMatchObject({
+      projectId: ops.id,
+      parentId: middle.id,
+    });
+  });
+
+  it('leaves a subtask in another project where it is', async () => {
+    const { asOwner, ops, mktColumns } = await setup();
+    const top = (await createIssue(asOwner, mktColumns[0].id, 'Top')).data!;
+    await createProject(asOwner, { key: 'DEV', name: 'Development' });
+    const dev = (await asOwner.projects({ projectKey: 'DEV' }).get()).data!;
+    const foreign = (
+      await asOwner
+        .projects({ projectKey: 'DEV' })
+        .issues.post({ columnId: dev.columns[0].id, title: 'Elsewhere' })
+    ).data!;
+    // The API refuses a parent in another project, so the old data is written directly.
+    await db.update(issue).set({ parentId: top.id }).where(eq(issue.id, foreign.id));
+
+    const res = await asOwner.issues({ issueId: top.id }).move.post({ projectId: ops.id });
+    expect(res.status).toBe(200);
+    expect((await read(asOwner, foreign.id)).projectId).toBe(foreign.projectId);
   });
 
   it('lists the watchers of the target project when read by the old number', async () => {

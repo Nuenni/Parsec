@@ -1,9 +1,12 @@
 import { pinnedFetch } from '@repo/net';
 import { resolveDownloadRedirects } from './attachment-download';
 import {
+  MAX_SOURCE_RESPONSE_BYTES,
   SourceRateLimitedError,
   type AttachmentDownload,
+  type ImportLog,
   type Page,
+  type SourceProject,
   type SourceReader,
 } from './reader';
 import type {
@@ -12,6 +15,7 @@ import type {
   CanonicalComment,
   CanonicalCustomField,
   CanonicalCycle,
+  CanonicalInitiative,
   CanonicalIssue,
   CanonicalLabel,
   CanonicalRelation,
@@ -25,13 +29,16 @@ import {
   mapLinearCycles,
   mapLinearIssue,
   mapLinearLabels,
+  mapLinearProject,
   mapLinearRelations,
   mapLinearStates,
+  parentOutsideScope,
   type LinearCommentNode,
   type LinearConnection,
   type LinearCycleNode,
   type LinearIssueNode,
   type LinearLabelNode,
+  type LinearProjectNode,
   type LinearRelationNode,
   type LinearScope,
   type LinearStateNode,
@@ -56,6 +63,7 @@ const MAX_RATE_LIMIT_WAIT_MS = 3_600_000;
 const ISSUE_FIELDS = `
   id identifier number title description priority dueDate createdAt updatedAt trashed
   state { id }
+  project { id }
   assignee { email }
   cycle { id }
   parent { id identifier team { id } project { id } }
@@ -93,6 +101,20 @@ const CYCLES_QUERY = `query Cycles($teamId: String!, $after: String) {
   }
 }`;
 
+const PROJECTS_QUERY = `query Projects($teamId: String!, $after: String) {
+  team(id: $teamId) {
+    connection: projects(first: ${PAGE_SIZE}, after: $after, includeArchived: true) {
+      nodes {
+        id name description content
+        status { type }
+        lead { email }
+        startDate targetDate createdAt updatedAt
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}`;
+
 const ISSUES_QUERY = `query Issues($filter: IssueFilter!, $after: String) {
   connection: issues(
     first: ${PAGE_SIZE}
@@ -108,6 +130,14 @@ const ISSUES_QUERY = `query Issues($filter: IssueFilter!, $after: String) {
 
 const ISSUE_QUERY = `query Issue($id: String!) {
   issue(id: $id) { ${ISSUE_FIELDS} }
+}`;
+
+const PROJECT_QUERY = `query Project($id: String!) {
+  project(id: $id) { name url }
+}`;
+
+const TEAM_QUERY = `query Team($id: String!) {
+  team(id: $id) { name key organization { urlKey } }
 }`;
 
 const RELATIONS_QUERY = `query Relations($id: String!, $after: String) {
@@ -196,10 +226,30 @@ export class LinearReader implements SourceReader {
     private readonly credential: LinearCredential,
     private readonly scope: LinearScope,
     private readonly fetch: typeof pinnedFetch = pinnedFetch,
+    private readonly log?: ImportLog,
   ) {
     if (scope.projectFilter === 'project' && !scope.projectId) {
       throw new Error('Linear scope needs a projectId when projectFilter is "project"');
     }
+  }
+
+  // The project the job reads, or the team for all its issues or those with no project.
+  async describeSource(): Promise<SourceProject> {
+    if (this.scope.projectFilter === 'project') {
+      const { project } = await this.graphql<{ project: { name: string; url: string } }>(
+        PROJECT_QUERY,
+        { id: this.scope.projectId },
+      );
+      return { name: project.name, url: project.url };
+    }
+    const { team } = await this.graphql<{
+      team: { name: string; key: string; organization: { urlKey: string } };
+    }>(TEAM_QUERY, { id: this.scope.teamId });
+    const workspace = encodeURIComponent(team.organization.urlKey);
+    return {
+      name: team.name,
+      url: `https://linear.app/${workspace}/team/${encodeURIComponent(team.key)}/all`,
+    };
   }
 
   async listStates(): Promise<CanonicalState[]> {
@@ -233,15 +283,40 @@ export class LinearReader implements SourceReader {
     return [];
   }
 
+  // Each Linear project of the job's scope becomes an initiative.
+  async listInitiatives(): Promise<CanonicalInitiative[]> {
+    if (this.scope.projectFilter === 'none') return [];
+    const nodes = await this.paginate<LinearProjectNode, TeamConnectionData<LinearProjectNode>>(
+      PROJECTS_QUERY,
+      { teamId: this.scope.teamId },
+      (data) => data.team.connection,
+    );
+    const kept =
+      this.scope.projectFilter === 'all'
+        ? nodes
+        : nodes.filter((node) => node.id === this.scope.projectId);
+    return kept.map(mapLinearProject);
+  }
+
   async listIssues(cursor: string | null): Promise<Page<CanonicalIssue>> {
-    const project =
-      this.scope.projectFilter === 'none' ? { null: true } : { id: { eq: this.scope.projectId } };
+    const filter: Record<string, unknown> = { team: { id: { eq: this.scope.teamId } } };
+    if (this.scope.projectFilter === 'none') filter.project = { null: true };
+    if (this.scope.projectFilter === 'project')
+      filter.project = { id: { eq: this.scope.projectId } };
     const data = await this.graphql<ConnectionData<LinearIssueNode>>(ISSUES_QUERY, {
-      filter: { team: { id: { eq: this.scope.teamId } }, project },
+      filter,
       after: cursor,
     });
     // includeArchived also returns issues in Linear's trash, which are deleted there.
     const kept = data.connection.nodes.filter((node) => !node.trashed);
+    // Discover reads each page once, so a line here counts the issues.
+    for (const node of kept) {
+      if (parentOutsideScope(node, this.scope)) {
+        this.log?.warn(
+          `An issue's parent is not in this import: the issue comes without a parent, and its description names the parent in Linear.`,
+        );
+      }
+    }
     return {
       items: kept.map((node) => mapLinearIssue(assertComplete(node), this.scope)),
       cursor: linearNextCursor(data.connection.pageInfo),
@@ -343,6 +418,7 @@ export class LinearReader implements SourceReader {
       headers: { Authorization: this.credential.apiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({ query, variables }),
       timeoutMs: REQUEST_TIMEOUT_MS,
+      maxBytes: MAX_SOURCE_RESPONSE_BYTES,
     });
     const body = (await res.json().catch(() => ({}))) as GraphqlResponse<D>;
     const errors = body.errors ?? [];
@@ -352,8 +428,10 @@ export class LinearReader implements SourceReader {
       headers: res.headers,
     });
     if (backoff !== null) throw new SourceRateLimitedError(backoff, 'Linear rate limit reached');
-    if (errors.length > 0) throw new Error(`Linear request failed: ${errors[0]!.message}`);
-    if (!res.ok || !body.data) throw new Error(`Linear request failed: HTTP ${res.status}`);
+    // Every query here is named ("query Issues(...)"), and the name says what was read.
+    const name = /^query (\w+)/.exec(query)?.[1] ?? 'query';
+    if (errors.length > 0) throw new Error(`Linear request ${name} failed: ${errors[0]!.message}`);
+    if (!res.ok || !body.data) throw new Error(`Linear request ${name} failed: HTTP ${res.status}`);
     return body.data;
   }
 }

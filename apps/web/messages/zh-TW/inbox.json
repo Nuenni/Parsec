@@ -1,6 +1,11 @@
 {
   "title": "收件匣",
   "empty": "暫無通知",
+  "blank": {
+    "title": "收件匣是空的",
+    "text": "有人把工作項目指派給你、提及你或回應你的留言，或者你關注的工作項目狀態改變時，你會在這裡收到通知。新留言請到「討論」查看。",
+    "joinRequests": "工作區的加入申請也會送到這裡，給負責處理申請的人。"
+  },
   "selectNotification": "選擇一則通知",
   "backToList": "收件匣",
   "filter": "篩選",
@@ -16,7 +21,9 @@
     "assigned": "已指派",
     "mentioned": "已提及",
     "commented": "有新留言",
-    "state_changed": "狀態已變更"
+    "state_changed": "狀態已變更",
+    "reacted": "有新回應",
+    "join_request": "加入申請"
   },
   "actions": {
     "markRead": "標為已讀",
@@ -33,6 +40,26 @@
     "mentioned": "{who} 提及了你",
     "commented": "{who} 發表了留言",
     "stateChanged": "{who} 將狀態從 {from} 更改為 {to}",
-    "stateChangedPlain": "{who} 更改了狀態"
+    "stateChangedPlain": "{who} 更改了狀態",
+    "reacted": "{who} 用 {emoji} 回應了你的留言",
+    "join_request": "申請加入工作區"
+  },
+  "joinRequest": {
+    "label": "加入申請",
+    "title": "{name} 申請加入 {workspace}",
+    "confirmed": "信箱已驗證",
+    "signedUp": "{date} 註冊",
+    "project": "專案",
+    "role": "角色",
+    "noProjects": "這個工作區還沒有專案。先建立一個專案，再把 {name} 新增進去。",
+    "add": "新增到專案",
+    "decline": "拒絕",
+    "activity": "動態",
+    "asked": "<b>{name}</b> 申請加入 {workspace}",
+    "added": "<b>{who}</b> 已將 {name} 以 {role} 身分新增到 {project}",
+    "declined": "<b>{who}</b> 拒絕了申請",
+    "someone": "有人",
+    "undo": "復原",
+    "loadFailed": "無法載入申請。"
   }
 }

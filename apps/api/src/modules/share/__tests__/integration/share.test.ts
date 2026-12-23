@@ -30,6 +30,115 @@ describe('share', () => {
     await resetDb();
   });
 
+  describe('sharing switches', () => {
+    // A link of each kind, read with no session, and the calls that make or change one.
+    async function links() {
+      const { asOwner, issueId } = await setup();
+      const project = asOwner.projects({ projectKey: 'MKT' });
+      const view = (await project.views.post({ name: 'Board', filters: {} })).data!;
+      const doc = (await project.documents.post({ title: 'Notes', content: 'See MKT-1.' })).data!;
+      const issueToken = (await asOwner.issues({ issueId }).share.post()).data!.token;
+      const viewToken = (await asOwner.views({ viewId: view.id }).share.post()).data!.token;
+      const documentToken = (await asOwner.documents({ documentId: doc.id }).share.post()).data!
+        .token;
+      return {
+        asOwner,
+        issueId,
+        project,
+        documentId: doc.id,
+        workspaceId: (await asOwner.workspaces.get()).data![0].id,
+        reads: async () => [
+          (await api.share.issue({ token: issueToken }).get()).status,
+          (await api.share.view({ token: viewToken }).get()).status,
+          (await api.share.view({ token: viewToken }).issues({ issueId }).get()).status,
+          (await api.share.view({ token: viewToken })['calendar.ics'].get()).status,
+          (await api.share.document({ token: documentToken }).get()).status,
+        ],
+        enables: async () => [
+          (await asOwner.issues({ issueId }).share.post()).status,
+          (await asOwner.views({ viewId: view.id }).share.post()).status,
+          (await asOwner.documents({ documentId: doc.id }).share.post()).status,
+        ],
+      };
+    }
+    const OPEN = [200, 200, 200, 200, 200];
+    const CLOSED = [404, 404, 404, 404, 404];
+
+    it('closes every link while the instance has sharing off, and opens the same links again', async () => {
+      const { asOwner, project, reads, enables } = await links();
+      expect(await reads()).toEqual(OPEN);
+
+      await asOwner.god['sharing-settings'].put({ enabled: false });
+      expect(await reads()).toEqual(CLOSED);
+      expect(await enables()).toEqual([403, 403, 403]);
+      expect((await project.get()).data!.sharingEnabled).toBe(false);
+
+      await asOwner.god['sharing-settings'].put({ enabled: true });
+      expect(await reads()).toEqual(OPEN);
+      expect((await project.get()).data!.sharingEnabled).toBe(true);
+    });
+
+    it('leaves the instance switch to god', async () => {
+      await signUpTestUser();
+      const { asOwner } = await setup();
+      const settings = asOwner.god['sharing-settings'];
+      expect((await settings.get()).status).toBe(403);
+      expect((await settings.put({ enabled: false })).status).toBe(403);
+    });
+
+    it('takes only a boolean for the instance switch', async () => {
+      const { asOwner } = await setup();
+      const settings = asOwner.god['sharing-settings'];
+      const enabled = 'nonsense' as unknown as boolean;
+      expect((await settings.put({ enabled })).status).toBe(400);
+      expect((await settings.get()).data).toEqual({ enabled: true });
+    });
+
+    it('closes the links of a workspace with sharing off', async () => {
+      const { asOwner, workspaceId, reads, enables } = await links();
+      await asOwner.workspaces({ workspaceId }).patch({ sharingEnabled: false });
+      expect(await reads()).toEqual(CLOSED);
+      expect(await enables()).toEqual([403, 403, 403]);
+
+      await asOwner.workspaces({ workspaceId }).patch({ sharingEnabled: true });
+      expect(await reads()).toEqual(OPEN);
+    });
+
+    it('keeps the links of the chosen teams only', async () => {
+      const { asOwner, project, workspaceId, reads, enables } = await links();
+      const { teamId } = (await project.get()).data!.project;
+      await asOwner.workspaces({ workspaceId }).patch({ sharingTeamsOnly: true });
+      expect(await reads()).toEqual(CLOSED);
+      expect(await enables()).toEqual([403, 403, 403]);
+
+      await asOwner.workspaces({ workspaceId }).patch({ sharingTeamIds: [teamId] });
+      expect(await reads()).toEqual(OPEN);
+      expect(await enables()).toEqual([200, 200, 200]);
+
+      await asOwner.workspaces({ workspaceId }).patch({ sharingTeamIds: [] });
+      expect(await reads()).toEqual(CLOSED);
+    });
+
+    it('still revokes a closed link and lists it', async () => {
+      const { asOwner, issueId, project, reads } = await links();
+      await asOwner.god['sharing-settings'].put({ enabled: false });
+      expect((await project.shares.get()).data!.issues.map((row) => row.id)).toEqual([issueId]);
+      expect((await asOwner.issues({ issueId }).share.delete()).status).toBe(204);
+
+      await asOwner.god['sharing-settings'].put({ enabled: true });
+      expect(await reads()).toEqual([404, 200, 200, 200, 200]);
+    });
+
+    it('keeps the issues of a closed document link out of the issue dialog', async () => {
+      const { asOwner, issueId, documentId } = await links();
+      await asOwner.documents({ documentId }).share.post({ includeIssues: true });
+      expect((await asOwner.issues({ issueId }).share.documents.get()).data).toHaveLength(1);
+
+      await asOwner.god['sharing-settings'].put({ enabled: false });
+      expect((await asOwner.issues({ issueId }).share.documents.get()).data).toEqual([]);
+    });
+  });
+
   describe('issue sharing', () => {
     it('enables a link, serves the public bundle, then revokes it', async () => {
       const { asOwner, issueId } = await setup();
@@ -87,15 +196,29 @@ describe('share', () => {
         endDate: end.toISOString().slice(0, 10),
       });
       await asOwner.issues({ issueId }).patch({ cycleId: cycle.data!.id });
+      const board = await asOwner.projects({ projectKey: 'MKT' }).get();
+      const columnId = board.data!.columns[0].id;
+      await asOwner
+        .projects({ projectKey: 'MKT' })
+        .issues.post({ columnId, title: 'Sub', parentId: issueId, assigneeUserId: ownerId });
+      const linked = await asOwner
+        .projects({ projectKey: 'MKT' })
+        .issues.post({ columnId, title: 'Linked', assigneeUserId: ownerId });
+      await asOwner
+        .issues({ issueId })
+        .links.post({ targetIssueId: linked.data!.id, kind: 'relates' });
 
       const token = (await asOwner.issues({ issueId }).share.post()).data!.token;
       const plain = await api.share.issue({ token }).get();
       expect(plain.data.issue).toMatchObject({
         title: 'Shared thing',
         assigneeUserId: null,
+        createdByUserId: null,
         labelIds: [],
         cycle: null,
       });
+      expect(plain.data.issue.subtasks).toMatchObject([{ assigneeUserId: null }]);
+      expect(plain.data.issue.links).toMatchObject([{ issue: { assigneeUserId: null } }]);
       expect(plain.data.feed).toEqual([]);
       expect(plain.data.project.labels).toEqual([]);
 
@@ -103,6 +226,9 @@ describe('share', () => {
       expect(same).toBe(token);
       const full = await api.share.issue({ token }).get();
       expect(full.data.issue.assigneeUserId).not.toBeNull();
+      expect(full.data.issue.createdByUserId).toBe(ownerId);
+      expect(full.data.issue.subtasks).toMatchObject([{ assigneeUserId: ownerId }]);
+      expect(full.data.issue.links).toMatchObject([{ issue: { assigneeUserId: ownerId } }]);
       expect(full.data.issue.labelIds).toHaveLength(1);
       expect(full.data.issue.cycle).toMatchObject({ name: 'Sprint 1' });
       expect(full.data.feed.length).toBeGreaterThan(0);
@@ -138,6 +264,24 @@ describe('share', () => {
       ]);
       expect(shared.data.issue.links).toEqual([]);
       expect(shared.data.issue.parent).toBeNull();
+    });
+
+    it('leaves the parent out of a link to a subtask', async () => {
+      const { asOwner, issueId, columnId } = await setup();
+      const subtask = (
+        await asOwner
+          .projects({ projectKey: 'MKT' })
+          .issues.post({ columnId, title: 'Step one', parentId: issueId })
+      ).data!;
+      const token = (await asOwner.issues({ issueId: subtask.id }).share.post({ extended: true }))
+        .data!.token;
+
+      const shared = await api.share.issue({ token }).get();
+      expect(shared.data.issue).toMatchObject({ parent: null, parentId: null, ancestors: [] });
+      expect(shared.data.feed.some((item: { action: string }) => item.action === 'parent')).toBe(
+        false,
+      );
+      expect(shared.data.feed.length).toBeGreaterThan(0);
     });
 
     it('rejects a malformed token', async () => {
@@ -237,6 +381,45 @@ describe('share', () => {
       expect(opened.status).toBe(404);
     });
 
+    it.each([
+      { match: 'all', shown: ['both'] },
+      { match: 'any', shown: ['both', 'status', 'priority'] },
+    ] as const)(
+      'shows the issues that meet $match of the view conditions',
+      async ({ match, shown }) => {
+        const { asOwner, issueId, columnId } = await setup();
+        const project = asOwner.projects({ projectKey: 'MKT' });
+        const board = await project.get();
+        const otherColumn = board.data!.columns[1].id;
+        const issues = {
+          status: issueId,
+          priority: (await project.issues.post({ columnId: otherColumn, title: 'Urgent' })).data!
+            .id,
+          both: (await project.issues.post({ columnId, title: 'Both', priority: 'urgent' })).data!
+            .id,
+          neither: (await project.issues.post({ columnId: otherColumn, title: 'Neither' })).data!
+            .id,
+        };
+        await asOwner.issues({ issueId: issues.priority }).patch({ priority: 'urgent' });
+        const view = await project.views.post({
+          name: 'Filtered',
+          filters: {
+            ...(match === 'any' && { match }),
+            conditions: [
+              { id: 'c1', field: 'status', op: 'is', values: [columnId] },
+              { id: 'c2', field: 'priority', op: 'is', values: ['urgent'] },
+            ],
+          },
+        });
+        const token = (await asOwner.views({ viewId: view.data!.id }).share.post()).data!.token;
+
+        const shared = await api.share.view({ token }).get();
+        const ids = shared.data.issues.map((i: { id: number }) => i.id);
+
+        expect(ids.sort()).toEqual(shown.map((name) => issues[name]).sort());
+      },
+    );
+
     it('excludes issues a cycle or initiative filter hides, by id and by status', async () => {
       const { asOwner, issueId, columnId } = await setup();
       const project = asOwner.projects({ projectKey: 'MKT' });
@@ -274,6 +457,23 @@ describe('share', () => {
         expect(ids).toContain(issueId);
         expect(ids).not.toContain(outside.data!.id);
       }
+    });
+
+    it.each([
+      { creator: 'owner', shown: true },
+      { creator: 'nobody', shown: false },
+    ] as const)('filters a shared view by creator ($creator)', async ({ creator, shown }) => {
+      const { asOwner, ownerId, issueId } = await setup();
+      const values = [creator === 'owner' ? ownerId : null];
+      const view = await asOwner.projects({ projectKey: 'MKT' }).views.post({
+        name: 'Filtered',
+        filters: { conditions: [{ id: 'c1', field: 'creator', op: 'is', values }] },
+      });
+      const token = (await asOwner.views({ viewId: view.data!.id }).share.post()).data!.token;
+
+      const shared = await api.share.view({ token }).get();
+      const ids = shared.data.issues.map((i: { id: number }) => i.id);
+      expect(ids.includes(issueId)).toBe(shown);
     });
 
     it('leaves relations to issues the view filter hides out of the board and the opened issue', async () => {
@@ -656,17 +856,17 @@ describe('share', () => {
       const shared = await api.share.document({ token }).get();
       expect(shared.status).toBe(200);
       expect(shared.data.document).toMatchObject({ id: root.id, title: 'Root', content: '# Root' });
-      expect(shared.data.project).toEqual({ name: 'Marketing', key: 'MKT' });
+      expect(shared.data.space).toEqual({ name: 'Marketing', key: 'MKT' });
       expect(shared.data.pages).toEqual([
         { id: root.id, parentId: null, title: 'Root', icon: null },
       ]);
 
-      const read = await documents(asOwner)({ documentId: root.id }).get();
+      const read = await asOwner.documents({ documentId: root.id }).get();
       expect(read.data).toMatchObject({ shareToken: token, shareIncludeChildren: false });
 
       expect((await asOwner.documents({ documentId: root.id }).share.delete()).status).toBe(204);
       expect((await api.share.document({ token }).get()).status).toBe(404);
-      const after = await documents(asOwner)({ documentId: root.id }).get();
+      const after = await asOwner.documents({ documentId: root.id }).get();
       expect(after.data!.shareToken).toBeNull();
     });
 
@@ -687,7 +887,7 @@ describe('share', () => {
       expect((await api.share.document({ token }).get()).data.issues).toEqual([]);
 
       await share.post({ includeIssues: true });
-      const read = await documents(asOwner)({ documentId: doc.id }).get();
+      const read = await asOwner.documents({ documentId: doc.id }).get();
       expect(read.data).toMatchObject({ shareIncludeIssues: true, shareIncludeChildren: false });
       const state = { name: expect.any(String), color: expect.any(String) };
       const shared = await api.share.document({ token }).get();
@@ -736,6 +936,42 @@ describe('share', () => {
       expect(child.id).toBeGreaterThan(0);
     });
 
+    it('closes its links while the project has Docs turned off, and keeps them', async () => {
+      const { asOwner, issueId } = await setup();
+      const project = asOwner.projects({ projectKey: 'MKT' });
+      const doc = (await documents(asOwner).post({ title: 'Notes', content: 'See MKT-1.' })).data!;
+      const other = (await documents(asOwner).post({ title: 'Other' })).data!;
+      const asset = (
+        await asOwner.documents({ documentId: doc.id }).assets.post({
+          file: new File(['bytes'], 'shot.png', { type: 'image/png' }),
+        })
+      ).data!;
+      const share = asOwner.documents({ documentId: doc.id }).share;
+      const { token } = (await share.post({ includeIssues: true })).data!;
+      const link = api.share.document({ token });
+      const reads = async () => [
+        (await link.get()).status,
+        (await link.assets({ publicId: asset.id }).raw.get()).status,
+        (await link.issues({ issueId }).get()).status,
+      ];
+      expect(await reads()).toEqual([200, 200, 200]);
+
+      await project.settings.patch({ features: { documents: false } });
+      expect(await reads()).toEqual([404, 404, 404]);
+      expect((await asOwner.issues({ issueId }).share.documents.get()).data).toEqual([]);
+      expect((await asOwner.documents({ documentId: other.id }).share.post()).status).toBe(403);
+      const listed = await project.shares.get();
+      expect(listed.data!.documents.map((row) => row.id)).toEqual([doc.id]);
+
+      await project.settings.patch({ features: { documents: true } });
+      expect(await reads()).toEqual([200, 200, 200]);
+
+      await project.settings.patch({ features: { documents: false } });
+      expect((await share.delete()).status).toBe(204);
+      await project.settings.patch({ features: { documents: true } });
+      expect((await link.get()).status).toBe(404);
+    });
+
     it('opens the subpages only when the link includes them, never the parent or a sibling', async () => {
       const { asOwner, parent, root, sibling, child, grandchild } = await tree();
       const { token } = (await asOwner.documents({ documentId: root.id }).share.post()).data!;
@@ -771,7 +1007,7 @@ describe('share', () => {
       ).data!;
       expect((await subpage(token, secret.id)).status).toBe(404);
 
-      await documents(asOwner)({ documentId: child.id }).archive.post({ version: child.version });
+      await asOwner.documents({ documentId: child.id }).archive.post({ version: child.version });
       const shared = await api.share.document({ token }).get();
       expect(shared.data.pages.map((p: { id: number }) => p.id)).toEqual([root.id]);
       expect((await subpage(token, child.id)).status).toBe(404);
@@ -781,10 +1017,10 @@ describe('share', () => {
     it('serves no archived page, and refuses to share one', async () => {
       const { asOwner, root, sibling } = await tree();
       const { token } = (await asOwner.documents({ documentId: root.id }).share.post()).data!;
-      await documents(asOwner)({ documentId: root.id }).archive.post({ version: root.version });
+      await asOwner.documents({ documentId: root.id }).archive.post({ version: root.version });
       expect((await api.share.document({ token }).get()).status).toBe(404);
 
-      await documents(asOwner)({ documentId: sibling.id }).archive.post({
+      await asOwner.documents({ documentId: sibling.id }).archive.post({
         version: sibling.version,
       });
       const res = await asOwner.documents({ documentId: sibling.id }).share.post();
@@ -798,10 +1034,10 @@ describe('share', () => {
       const { token } = (await rootShare.post({ includeChildren: true })).data!;
       const { token: childToken } = (await childShare.post()).data!;
 
-      await documents(asOwner)({ documentId: root.id }).archive.post({ version: root.version });
+      await asOwner.documents({ documentId: root.id }).archive.post({ version: root.version });
       const [rootRow, childRow] = await Promise.all(
         [root.id, child.id].map(
-          async (id) => (await documents(asOwner)({ documentId: id }).get()).data!,
+          async (id) => (await asOwner.documents({ documentId: id }).get()).data!,
         ),
       );
       expect(rootRow).toMatchObject({ shareToken: null, shareIncludeChildren: false });
@@ -809,8 +1045,8 @@ describe('share', () => {
       expect((await api.share.document({ token }).get()).status).toBe(404);
       expect((await api.share.document({ token: childToken }).get()).status).toBe(404);
 
-      await documents(asOwner)({ documentId: root.id }).restore.post({ version: rootRow.version });
-      const restored = (await documents(asOwner)({ documentId: root.id }).get()).data!;
+      await asOwner.documents({ documentId: root.id }).restore.post({ version: rootRow.version });
+      const restored = (await asOwner.documents({ documentId: root.id }).get()).data!;
       expect(restored.shareToken).toBeNull();
       expect((await api.share.document({ token }).get()).status).toBe(404);
       const again = (await rootShare.post()).data!;
@@ -823,12 +1059,12 @@ describe('share', () => {
       expect((await asOwner.documents({ documentId: secret.id }).share.post()).status).toBe(404);
 
       const { token } = (await asOwner.documents({ documentId: root.id }).share.post()).data!;
-      const made = await documents(asOwner)({ documentId: root.id }).access.post({
+      const made = await asOwner.documents({ documentId: root.id }).access.post({
         version: root.version,
         isPrivate: true,
       });
       expect(made.data).toMatchObject({ isPrivate: true, shareToken: null });
-      await documents(asOwner)({ documentId: root.id }).access.post({
+      await asOwner.documents({ documentId: root.id }).access.post({
         version: made.data!.version,
         isPrivate: false,
       });
@@ -848,14 +1084,14 @@ describe('share', () => {
         .set({ shareExpiresAt: new Date(Date.now() - 1000) })
         .where(eq(projectDocument.id, root.id));
       expect((await api.share.document({ token: first.token }).get()).status).toBe(404);
-      const read = await documents(asOwner)({ documentId: root.id }).get();
+      const read = await asOwner.documents({ documentId: root.id }).get();
       expect(read.data).toMatchObject({ shareToken: null, shareExpiresAt: null });
 
       expect(await sweepExpiredShares()).toBe(1);
       const again = (await asOwner.documents({ documentId: root.id }).share.post()).data!;
       expect(again.token).not.toBe(first.token);
       expect(again.expiresAt).toBeNull();
-      const reread = await documents(asOwner)({ documentId: root.id }).get();
+      const reread = await asOwner.documents({ documentId: root.id }).get();
       expect(reread.data!.shareIncludeChildren).toBe(false);
       expect((await api.share.document({ token: first.token }).get()).status).toBe(404);
     });
@@ -882,7 +1118,10 @@ describe('share', () => {
       // Documents edit shares the page; turning on linked issues also takes work_items edit.
       const editorRole = await createRole(asOwner, 'MKT', {
         name: 'Doc editor',
-        permissions: { documents: { read: true, edit: true }, work_items: { read: true } },
+        permissions: {
+          documents: { read: true, create: true, edit: true },
+          work_items: { read: true },
+        },
       });
       await asOwner
         .projects({ projectKey: 'MKT' })
@@ -902,24 +1141,28 @@ describe('share', () => {
       const { asOwner, root, sibling, child } = await tree();
       const upload = async (documentId: number) =>
         (
-          await documents(asOwner)({ documentId }).assets.post({
+          await asOwner.documents({ documentId }).assets.post({
             file: new File([`bytes of ${documentId}`], 'shot.png', { type: 'image/png' }),
           })
         ).data!;
       const own = await upload(root.id);
       const below = await upload(child.id);
       const beside = await upload(sibling.id);
-      await documents(asOwner)({ documentId: root.id }).patch({
+      await asOwner.documents({ documentId: root.id }).patch({
         version: root.version,
         content: `![own](/protected-media${own.url})\n\n![beside](/protected-media${beside.url})`,
+        cover: `/protected-media${own.url}`,
       });
 
       const { token } = (await asOwner.documents({ documentId: root.id }).share.post()).data!;
       const shared = await api.share.document({ token }).get();
-      expect(shared.data.document.content).toBe(
-        `![own](/media/share/document/${token}/assets/${own.id}/raw)\n\n` +
-          `![beside](/media/share/document/${token}/assets/${beside.id}/raw)`,
+      expect(shared.data.document.cover).toBe(
+        `/media/share/document/${token}/assets/${own.id}/raw`,
       );
+      const json = JSON.stringify(shared.data.document.contentJson);
+      expect(json).toContain(`"src":"/media/share/document/${token}/assets/${own.id}/raw"`);
+      expect(json).toContain(`"src":"/media/share/document/${token}/assets/${beside.id}/raw"`);
+      expect(shared.data.document.content).not.toContain(token);
 
       const asset = (publicId: string) =>
         api.share.document({ token }).assets({ publicId }).raw.get();
@@ -936,6 +1179,57 @@ describe('share', () => {
 
       await asOwner.documents({ documentId: root.id }).share.delete();
       expect((await asset(own.id)).status).toBe(404);
+    });
+
+    it('puts the token into no URL of another host', async () => {
+      const { asOwner, root } = await tree();
+      const own = (
+        await asOwner.documents({ documentId: root.id }).assets.post({
+          file: new File(['bytes'], 'shot.png', { type: 'image/png' }),
+        })
+      ).data!;
+      const local = `/protected-media${own.url}`;
+      const external = [
+        `https://other.example/projects/a${own.url}`,
+        `https://other.example${own.url}`,
+        `https://other.example${local}`,
+      ];
+      const sharedAs = async (body: Record<string, unknown>) => {
+        const current = (await asOwner.documents({ documentId: root.id }).get()).data!;
+        await asOwner
+          .documents({ documentId: root.id })
+          .patch({ version: current.version, cover: external[1], ...body });
+        const { token } = (await asOwner.documents({ documentId: root.id }).share.post()).data!;
+        const { document } = (await api.share.document({ token }).get()).data!;
+        const json = JSON.stringify(document.contentJson);
+        expect(document.cover).toBe(external[1]);
+        expect(document.content).not.toContain(token);
+        expect(json.split(token)).toHaveLength(2);
+        expect(json).toContain(`"src":"/media/share/document/${token}/assets/${own.id}/raw"`);
+        for (const url of external) expect(json).toContain(`"${url}"`);
+      };
+
+      await sharedAs({
+        content:
+          `![own](${local})\n\n![a](${external[0]})\n\n[b](${external[1]})\n\n` +
+          `<img src="${external[2]}">`,
+      });
+      const link = (href: string) => ({
+        type: 'paragraph',
+        content: [{ type: 'text', text: 'Link', marks: [{ type: 'link', attrs: { href } }] }],
+      });
+      await sharedAs({
+        content: 'Page',
+        contentJson: {
+          type: 'doc',
+          content: [
+            { type: 'image', attrs: { src: local } },
+            { type: 'image', attrs: { src: external[0] } },
+            link(external[1]),
+            { type: 'image', attrs: { src: external[2] } },
+          ],
+        },
+      });
     });
   });
 });

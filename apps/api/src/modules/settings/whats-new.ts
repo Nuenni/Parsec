@@ -1,4 +1,5 @@
 import { db, appSetting, userPreference } from '@repo/db';
+import type { Locale } from '@repo/mailer';
 import { eq, sql } from 'drizzle-orm';
 import type { AuthUser } from '#shared/access';
 import { getAppVersion, releasesSince, type Release } from './updates';
@@ -39,7 +40,8 @@ export interface TeamsMigrationReport {
 
 export interface WhatsNew {
   version: string;
-  // False once the user closes the screen for this version.
+  // False once the user closes the screen for this version, and always for a user
+  // who turned it off in their preferences, except the instance owner.
   pending: boolean;
   // Every release this user has not seen yet, newest first.
   releases: Release[];
@@ -58,7 +60,7 @@ async function readSetting<T>(key: string): Promise<T | null> {
 export async function getWhatsNew(user: AuthUser): Promise<WhatsNew> {
   const version = getAppVersion();
   const [preference] = await db
-    .select({ seenVersion: userPreference.seenVersion })
+    .select({ seenVersion: userPreference.seenVersion, hidden: userPreference.whatsNewHidden })
     .from(userPreference)
     .where(eq(userPreference.userId, user.id));
   const admin = user.role === 'god';
@@ -77,7 +79,9 @@ export async function getWhatsNew(user: AuthUser): Promise<WhatsNew> {
     : null;
   return {
     version,
-    pending: preference?.seenVersion !== version,
+    // The instance owner can't turn it off: their screen carries the backup notice and
+    // the migration report, which are shown nowhere else.
+    pending: (admin || !preference?.hidden) && preference?.seenVersion !== version,
     releases,
     backup,
     migration,
@@ -86,10 +90,10 @@ export async function getWhatsNew(user: AuthUser): Promise<WhatsNew> {
 
 // Closes the screen for this user, for the version they saw. A row is written even
 // when they have no preferences yet, so the screen does not come back.
-export async function markWhatsNewSeen(userId: string): Promise<void> {
+export async function markWhatsNewSeen(userId: string, locale: Locale): Promise<void> {
   await db
     .insert(userPreference)
-    .values({ userId, seenVersion: getAppVersion() })
+    .values({ userId, locale, seenVersion: getAppVersion() })
     .onConflictDoUpdate({
       target: userPreference.userId,
       set: { seenVersion: getAppVersion(), updatedAt: sql`now()` },
